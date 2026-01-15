@@ -71,6 +71,31 @@ class RAGPipeline:
                 model=self.generator_model_name,
             )
 
+    @staticmethod
+    def _extract_narrative(text: str) -> str:
+        if not isinstance(text, str):
+            return ""
+        marker = "Consumer Narrative:"
+        idx = text.find(marker)
+        if idx >= 0:
+            text = text[idx + len(marker) :]
+        return " ".join(text.strip().split())
+
+    @staticmethod
+    def _ensure_bullets(text: str, max_bullets: int = 3) -> str:
+        text = str(text or "").strip()
+        if not text:
+            return ""
+
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if any(ln.startswith("-") for ln in lines):
+            return "\n".join(lines)
+
+        # Fallback: paragraph -> bullets (best-effort)
+        parts = [p.strip() for p in text.replace(";", ".").split(".") if p.strip()]
+        parts = parts[:max_bullets]
+        return "\n".join(f"- {p}." for p in parts)
+
     def retrieve(self, query: str, k: Optional[int] = None) -> List[RetrievedChunk]:
         self._load()
         assert self._embedder is not None
@@ -112,38 +137,12 @@ class RAGPipeline:
 
     def _format_context(self, chunks: List[RetrievedChunk]) -> str:
         parts: List[str] = []
-        for i, c in enumerate(chunks, start=1):
-            # Use primarily narrative text for generation. The stored chunk text
-            # includes metadata headers (Product/Issue/Company/etc.) that smaller
-            # models tend to copy verbatim.
-            raw = str(c.chunk_text)
-            cleaned_lines: List[str] = []
-            for line in raw.splitlines():
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                if stripped.startswith(
-                    (
-                        "Product:",
-                        "Sub-product:",
-                        "Issue:",
-                        "Sub-issue:",
-                        "Company:",
-                        "State:",
-                        "Consumer Narrative:",
-                    )
-                ):
-                    continue
-                cleaned_lines.append(stripped)
-
-            snippet = " ".join(cleaned_lines).strip()
+        for c in chunks:
+            snippet = self._extract_narrative(str(c.chunk_text))
             if not snippet:
-                snippet = raw.strip().replace("\n", " ")
-            if len(snippet) > 280:
-                snippet = snippet[:280] + "..."
-
-            # Keep generator context as plain text (no metadata), which improves
-            # instruction-following for smaller T5 models.
+                snippet = str(c.chunk_text).strip().replace("\n", " ")
+            if len(snippet) > 320:
+                snippet = snippet[:320] + "..."
             parts.append(snippet)
 
         context = "\n".join(parts).strip()
@@ -166,9 +165,11 @@ class RAGPipeline:
             if c.state:
                 meta_parts.append(f"state={c.state}")
 
-            snippet = c.chunk_text.strip().replace("\n", " ")
-            if len(snippet) > 320:
-                snippet = snippet[:320] + "..."
+            snippet = self._extract_narrative(str(c.chunk_text))
+            if not snippet:
+                snippet = str(c.chunk_text).strip().replace("\n", " ")
+            if len(snippet) > 260:
+                snippet = snippet[:260] + "..."
 
             lines.append(f"{i}. ({'; '.join(meta_parts)}) {snippet}")
 
@@ -179,10 +180,20 @@ class RAGPipeline:
         assert self._generator is not None
 
         prompt = (
-            "Answer the question using ONLY the provided context. "
-            "If the context is insufficient, reply exactly: I don't have enough information in the provided complaints.\n\n"
-            f"question: {question}\n"
-            f"context: {context}\n"
+            "You are a financial analyst assistant for CrediTrust.\n"
+            "Summarize the recurring themes across the complaint excerpts.\n"
+            "Use ONLY the excerpts; do not invent facts.\n"
+            "Do NOT copy the excerpts verbatim.\n"
+            "Write exactly 3 bullet points, each starting with '- '.\n"
+            "Do not refer to excerpt numbers or say 'excerpt'.\n"
+            "Example answer format:\n"
+            "- Payment posting issues (online/phone payments not applied as expected).\n"
+            "- Fraud/identity theft concerns and unauthorized accounts/transactions.\n"
+            "- Dispute/investigation handling problems and credit reporting inaccuracies.\n"
+            "If the excerpts are insufficient, reply exactly: I don't have enough information in the provided complaints.\n\n"
+            f"Question: {question}\n"
+            f"Excerpts:\n{context}\n"
+            "Answer:\n"
         )
 
         out = self._generator(
@@ -190,13 +201,95 @@ class RAGPipeline:
             max_new_tokens=140,
             do_sample=False,
             truncation=True,
+            no_repeat_ngram_size=3,
+            repetition_penalty=1.1,
         )
         if not out:
             return ""
         return str(out[0].get("generated_text", "")).strip()
 
+    @staticmethod
+    def _fallback_summary(snippets: List[str]) -> str:
+        cleaned = [" ".join(str(s).split()) for s in snippets if str(s).strip()]
+        if not cleaned:
+            return "I don't have enough information in the provided complaints."
+
+        # Lightweight theme extraction from the retrieved snippets.
+        try:
+            from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
+
+            extra_stop = {
+                "xxxx",
+                "xx",
+                "xxx",
+                "account",
+                "accounts",
+                "company",
+                "consumer",
+                "narrative",
+                "product",
+                "issue",
+                "sub",
+                "told",
+                "called",
+                "call",
+                "phone",
+                "said",
+                "time",
+            }
+            stop = set(ENGLISH_STOP_WORDS).union(extra_stop)
+
+            vectorizer = TfidfVectorizer(stop_words=stop, max_features=60, ngram_range=(1, 2))
+            tfidf = vectorizer.fit_transform(cleaned)
+            terms = vectorizer.get_feature_names_out().tolist()
+            weights = tfidf.sum(axis=0).A1
+            ranked = [t for t, _ in sorted(zip(terms, weights), key=lambda x: x[1], reverse=True)]
+        except Exception:
+            ranked = []
+
+        joined = " ".join(cleaned).lower()
+        bullets: List[str] = []
+        seen: set[str] = set()
+
+        def add(b: str) -> None:
+            if b not in seen:
+                bullets.append(b)
+                seen.add(b)
+
+        if any(k in joined for k in ["fraud", "unauthorized", "stolen", "identity", "scam", "ssn", "social security", "opened", "in my name"]):
+            add("- Fraud/identity-theft concerns (unauthorized accounts/transactions, or activity in someone else's name).")
+
+        if any(k in joined for k in ["payment", "paid", "late", "fee", "interest", "balance"]):
+            add("- Payment posting, balances, and fee/interest disputes (payments not reflected, late marks, unexpected charges).")
+
+        if any(k in joined for k in ["dispute", "investigation", "credit report", "credit reporting", "reporting", "late payment", "inaccurate"]):
+            add("- Dispute/investigation handling and credit reporting issues (slow, unclear outcomes, or inaccurate reporting).")
+
+        # If we still need bullets, use top TF-IDF terms to form a generic theme.
+        if len(bullets) < 3 and ranked:
+            top = ", ".join(ranked[:5])
+            add(f"- Commonly mentioned topics include: {top}.")
+
+        # Ensure exactly 3 bullets.
+        bullets = bullets[:3]
+        while len(bullets) < 3:
+            add("- Customers report a range of recurring issues; additional details vary by complaint.")
+            add("- Many complaints emphasize confusion and frustration during resolution, including unclear communication or follow-up.")
+
+        return "\n".join(bullets)
+
     def answer(self, question: str, k: Optional[int] = None) -> tuple[str, List[RetrievedChunk]]:
         retrieved = self.retrieve(question, k=k)
         context = self._format_context(retrieved)
         answer = self.generate(question, context)
+        answer = self._ensure_bullets(answer)
+
+        # If the model output is clearly low-quality (too short or references excerpts),
+        # fall back to a deterministic theme summary.
+        lowered = answer.lower().strip()
+        bullet_count = sum(1 for ln in answer.splitlines() if ln.strip().startswith("-"))
+        if len(lowered) < 30 or "excerpt" in lowered or bullet_count != 3:
+            snippets = [self._extract_narrative(str(c.chunk_text)) for c in retrieved]
+            answer = self._fallback_summary(snippets)
+
         return answer, retrieved

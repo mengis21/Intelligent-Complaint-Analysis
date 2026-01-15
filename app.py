@@ -13,20 +13,31 @@ def build_app() -> gr.Blocks:
         if not question:
             return "Please enter a question.", ""
 
-        answer, sources = rag.answer(question)
-        sources_md = rag.format_sources_markdown(sources)
+        try:
+            answer, sources = rag.answer(question)
+            sources_md = rag.format_sources_markdown(sources)
 
-        # Render answer as markdown bullets when possible
-        answer_md = answer.strip()
-        if not answer_md:
-            answer_md = "I don't have enough information in the provided complaints."
+            answer_md = str(answer or "").strip()
+            if not answer_md:
+                answer_md = "I don't have enough information in the provided complaints."
 
-        return answer_md, sources_md
+            return answer_md, sources_md
+        except FileNotFoundError as e:
+            return (
+                "Index not found. Build it first by running: `python scripts/run_task2_build_index.py`",
+                f"Error: {e}",
+            )
+        except Exception as e:
+            return (
+                "An error occurred while generating the answer. Check the terminal logs for details.",
+                f"Error: {type(e).__name__}: {e}",
+            )
 
     with gr.Blocks(title="CrediTrust Complaint Assistant") as demo:
         gr.Markdown(
             "# Intelligent Complaint Analysis\n"
-            "Ask a question about customer complaints and get an evidence-backed answer."
+            "Ask a question about customer complaints and get an evidence-backed answer.\n\n"
+            "**Tip:** The first question can take a minute (models may load/download)."
         )
 
         with gr.Row():
@@ -52,8 +63,8 @@ def build_app() -> gr.Blocks:
             "**Note:** This demo uses a local RAG pipeline. Build the index first with `python scripts/run_task2_build_index.py`."
         )
 
-    return demo
+    return demo.queue()
 
 
 if __name__ == "__main__":
-    build_app().launch()
+    build_app().launch(show_error=True)
