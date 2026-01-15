@@ -3,8 +3,13 @@ __pycache__/
 *.pyc
 .DS_Store
 Technical Content/
-data/raw/
-data/processed/
-vector_store/
-reports/images/
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+data/filtered_complaints.csv
+
+vector_store/*
+!vector_store/.gitkeep
+!vector_store/README.md
 *.ipynb_checkpoints/
